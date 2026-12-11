@@ -1,6 +1,7 @@
 package com.ahmad016.tvtube
 
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.net.Uri
@@ -15,6 +16,8 @@ import androidx.webkit.WebViewFeature
 
 class MainActivity : Activity() {
     private lateinit var page: WebView
+    private lateinit var updater: AppUpdater
+    private val scriptWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var lastBack = -2000L
     private val origin = "https://www.youtube.com"
 
@@ -44,11 +47,27 @@ class MainActivity : Activity() {
                 "AppleWebKit/537.36 (KHTML, like Gecko) $chrome TV Safari/537.36"
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(page, true)
-        var script = assets.open("adstrip.js").bufferedReader().use { it.readText() }
-        if (debug) script = script.replace("const debug = false;", "const debug = true;")
+        updater = AppUpdater(this)
+        val store = ScriptStore(applicationContext)
+        val initial = store.current()
         val early = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-        if (early) WebViewCompat.addDocumentStartJavaScript(page, script, setOf(origin))
+        var registration: androidx.webkit.ScriptHandler? = null
+        var script = ""
+        fun register(active: AdScript) {
+            script = if (debug) active.body.replace("const debug = false;", "const debug = true;") else active.body
+            registration?.remove()
+            if (early) registration = WebViewCompat.addDocumentStartJavaScript(page, script, setOf(origin))
+            Log.d("TVTube", "adstrip ${active.source} v${active.version} registered (documentStart=$early)")
+        }
+        register(initial)
+        var scheduled = false
         page.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String) {
+                if (!scheduled && trusted(Uri.parse(url))) {
+                    scheduled = true
+                    view.postDelayed({ updater.check() }, 5000)
+                }
+            }
             @Deprecated("Legacy WebView")
             override fun shouldOverrideUrlLoading(view: WebView, url: String) = !trusted(Uri.parse(url))
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
@@ -65,6 +84,26 @@ class MainActivity : Activity() {
         }
         page.requestFocus()
         page.loadUrl("$origin/tv")
+        scriptWorker.execute {
+            try {
+                val fresh = store.refresh(initial) ?: return@execute
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) {
+                        register(fresh)
+                        // Paused playback still owns the screen. TV routes can use a hash.
+                        page.evaluateJavascript("""
+                            (() => {
+                              if (/watch|shorts|live_stream/i.test(location.pathname + location.hash)) return true;
+                              return Array.from(document.querySelectorAll('video')).some(v =>
+                                !v.paused || (v.currentSrc && v.getBoundingClientRect().height > 0));
+                            })()
+                        """.trimIndent()) { player ->
+                            if (!isDestroyed && !isFinishing && player == "false") page.reload()
+                        }
+                    }
+                }
+            } catch (e: Exception) { Log.d("TVTube", "Ad script refresh: ${e.message}") }
+        }
     }
 
     // Follow actual media state, including video elements replaced by SPA navigation.
@@ -116,7 +155,14 @@ class MainActivity : Activity() {
             else -> super.dispatchKeyEvent(event)
         }
     }
+    @Deprecated("Unknown-app sources settings result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == AppUpdater.SETTINGS) updater.settingsReturned()
+    }
     override fun onDestroy() {
+        updater.close()
+        scriptWorker.shutdownNow()
         (page.parent as? android.view.ViewGroup)?.removeView(page)
         page.destroy()
         super.onDestroy()
