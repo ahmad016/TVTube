@@ -1,3 +1,4 @@
+// TVTube ad script v2
 (() => {
   'use strict';
   if (window !== top || location.origin !== 'https://www.youtube.com' || window.__tvTubeInstalled) return;
