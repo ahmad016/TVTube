@@ -1,0 +1,124 @@
+package com.ahmad016.tvtube
+
+import android.app.Activity
+import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
+import android.view.KeyEvent
+import android.view.View
+import android.webkit.*
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+
+class MainActivity : Activity() {
+    private lateinit var page: WebView
+    private var lastBack = -2000L
+    private val origin = "https://www.youtube.com"
+
+    private fun trusted(url: Uri) = url.scheme == "https" && url.host == "www.youtube.com" &&
+        (url.port == -1 || url.port == 443)
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        immerse()
+        val debug = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+        WebView.setWebContentsDebuggingEnabled(debug)
+        page = WebView(this)
+        setContentView(page)
+        page.setBackgroundColor(android.graphics.Color.BLACK)
+        page.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
+            allowFileAccess = false
+            allowContentAccess = false
+            // Use the real WebView engine version. A Cobalt engine token negotiates
+            // a player configuration this Chromium runtime cannot play.
+            val chrome = Regex("Chrome/[0-9.]+").find(userAgentString)?.value ?: "Chrome/143.0"
+            userAgentString = "Mozilla/5.0 (SMART-TV; Linux; Android 11; NVIDIA SHIELD Android TV) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) $chrome TV Safari/537.36"
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(page, true)
+        var script = assets.open("adstrip.js").bufferedReader().use { it.readText() }
+        if (debug) script = script.replace("const debug = false;", "const debug = true;")
+        val early = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        if (early) WebViewCompat.addDocumentStartJavaScript(page, script, setOf(origin))
+        page.webViewClient = object : WebViewClient() {
+            @Deprecated("Legacy WebView")
+            override fun shouldOverrideUrlLoading(view: WebView, url: String) = !trusted(Uri.parse(url))
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                request.isForMainFrame && !trusted(request.url)
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                if (!early && trusted(Uri.parse(url))) view.evaluateJavascript(script, null)
+            }
+        }
+        page.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                if (debug && message.message().startsWith("[adstrip]")) Log.d("TVTube", message.message())
+                return super.onConsoleMessage(message)
+            }
+        }
+        page.requestFocus()
+        page.loadUrl("$origin/tv")
+    }
+
+    // Follow actual media state, including video elements replaced by SPA navigation.
+    private val checkPlayback = object : Runnable {
+        override fun run() {
+            page.evaluateJavascript("Array.from(document.querySelectorAll('video')).some(v => !v.paused && !v.ended)") {
+                page.keepScreenOn = it == "true" && !isFinishing
+            }
+            page.postDelayed(this, 1500)
+        }
+    }
+    override fun onResume() { super.onResume(); page.onResume(); page.post(checkPlayback) }
+    override fun onPause() {
+        page.removeCallbacks(checkPlayback)
+        page.keepScreenOn = false
+        page.onPause()
+        super.onPause()
+    }
+    private fun immerse() {
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+    }
+    override fun onWindowFocusChanged(focused: Boolean) {
+        super.onWindowFocusChanged(focused)
+        if (focused) immerse()
+    }
+    @Deprecated("TV remote back key")
+    override fun onBackPressed() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastBack < 700) { finish(); return }
+        lastBack = now
+        page.evaluateJavascript("""
+            /^\/tv\/?$/.test(location.pathname) && ['', '#', '#/', '#/home'].includes(location.hash)
+              && !Array.from(document.querySelectorAll('[role="dialog"]')).some(el => el.getClientRects().length)
+        """.trimIndent()) { root ->
+            if (!isFinishing) {
+                if (root == "true") finish()
+                else for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                    page.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ESCAPE))
+            }
+        }
+    }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Chromium translates the transport keys for the TV page.
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_MEDIA_STOP,
+            KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> page.dispatchKeyEvent(event)
+            else -> super.dispatchKeyEvent(event)
+        }
+    }
+    override fun onDestroy() {
+        (page.parent as? android.view.ViewGroup)?.removeView(page)
+        page.destroy()
+        super.onDestroy()
+    }
+}
