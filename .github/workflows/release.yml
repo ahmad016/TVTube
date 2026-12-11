@@ -1,0 +1,83 @@
+name: Build and release
+
+# Every push to main builds a signed APK and publishes it as the latest release.
+# The app reads https://github.com/ahmad016/TVTube/releases/latest/download/:
+#   update.json     -> "Update available" popup when versionCode increases
+#   tvtube.apk      -> the app
+#   adstrip.js      -> ad-stripping script, applied silently
+#   adstrip.version -> integer; the app downloads adstrip.js when it increases
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore: [ '**.md' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Read versions
+        id: ver
+        run: |
+          set -euo pipefail
+          code=$(grep -E '^versionCode=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+          name=$(grep -E '^versionName=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+          script=$(tr -d '[:space:]' < adstrip.version)
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+          echo "App $name ($code), ad script v$script"
+
+      - name: Build signed APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease -PtvtubeVersionCode=${{ steps.ver.outputs.code }} -PtvtubeVersionName=${{ steps.ver.outputs.name }}
+
+      - name: Prepare release files
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk out/tvtube.apk
+          cp app/src/main/assets/adstrip.js out/adstrip.js
+          cp adstrip.version out/adstrip.version
+          python3 - <<'EOF'
+          import json
+          changelog = [l.strip() for l in open("CHANGELOG.txt", encoding="utf-8") if l.strip()][:8]
+          json.dump({
+              "versionCode": int("${{ steps.ver.outputs.code }}"),
+              "versionName": "${{ steps.ver.outputs.name }}",
+              "apkUrl": "tvtube.apk",
+              "changelog": changelog or ["Bug fixes"],
+          }, open("out/update.json", "w"), indent=2)
+          EOF
+          cat out/update.json
+          ls -la out
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v${{ steps.ver.outputs.name }}-build${{ github.run_number }}"
+          gh release create "$TAG" out/* \
+            --target "$GITHUB_SHA" \
+            --title "TVTube ${{ steps.ver.outputs.name }} (build ${{ github.run_number }})" \
+            --notes-file CHANGELOG.txt \
+            --latest

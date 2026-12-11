@@ -18,12 +18,27 @@ android {
         versionCode providers.gradleProperty('tvtubeVersionCode').getOrElse('1').toInteger()
         versionName providers.gradleProperty('tvtubeVersionName').getOrElse('1.0')
     }
+    signingConfigs {
+        release {
+            def props = new Properties()
+            def f = rootProject.file('signing/keystore.properties')
+            if (f.exists()) {
+                f.withInputStream { props.load(it) }
+                storeFile file(props['storeFile'])
+                storePassword props['storePassword']
+                keyAlias props['keyAlias']
+                keyPassword props['keyPassword']
+            }
+        }
+    }
     buildTypes {
         debug {
             buildConfigField 'String', 'UPDATE_BASE_URL', '"http://10.0.2.2:8765/"'
         }
         release {
             buildConfigField 'String', 'UPDATE_BASE_URL', '"https://github.com/ahmad016/TVTube/releases/latest/download/"'
+            signingConfig signingConfigs.release
+            minifyEnabled false
         }
     }
     buildFeatures { buildConfig true }
