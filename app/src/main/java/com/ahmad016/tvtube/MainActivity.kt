@@ -3,19 +3,27 @@ package com.ahmad016.tvtube
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.webkit.*
+import android.widget.FrameLayout
+import android.widget.ProgressBar
+import kotlin.math.roundToInt
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
 class MainActivity : Activity() {
     private lateinit var page: WebView
+    private lateinit var spinner: ProgressBar
+    private var foreground = false
     private lateinit var updater: AppUpdater
     private val scriptWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var lastBack = -2000L
@@ -30,8 +38,26 @@ class MainActivity : Activity() {
         val debug = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         WebView.setWebContentsDebuggingEnabled(debug)
         page = WebView(this)
-        setContentView(page)
-        page.setBackgroundColor(android.graphics.Color.BLACK)
+        spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+            visibility = View.GONE
+        }
+        val size = (56 * resources.displayMetrics.density).roundToInt()
+        setContentView(FrameLayout(this).apply {
+            addView(page)
+            addView(spinner, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
+        })
+        page.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun setLoading(loading: Boolean) {
+                runOnUiThread {
+                    spinner.visibility = if (foreground && loading) View.VISIBLE else View.GONE
+                    if (debug) Log.d("TVTube", "Loading spinner visible=${spinner.visibility == View.VISIBLE}")
+                }
+            }
+        }, "TVTubeBridge")
+        page.setBackgroundColor(Color.BLACK)
         page.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -51,6 +77,8 @@ class MainActivity : Activity() {
         val store = ScriptStore(applicationContext)
         val initial = store.current()
         val early = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        val playerState = assets.open("player-state.js").bufferedReader().use { it.readText() }
+        if (early) WebViewCompat.addDocumentStartJavaScript(page, playerState, setOf(origin))
         var registration: androidx.webkit.ScriptHandler? = null
         var script = ""
         fun register(active: AdScript) {
@@ -63,6 +91,7 @@ class MainActivity : Activity() {
         var scheduled = false
         page.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
+                if (!early && trusted(Uri.parse(url))) view.evaluateJavascript(playerState, null)
                 if (!scheduled && trusted(Uri.parse(url))) {
                     scheduled = true
                     view.postDelayed({ updater.check() }, 5000)
@@ -73,10 +102,17 @@ class MainActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                 request.isForMainFrame && !trusted(request.url)
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                if (!early && trusted(Uri.parse(url))) view.evaluateJavascript(script, null)
+                spinner.visibility = View.GONE
+                if (!early && trusted(Uri.parse(url))) {
+                    view.evaluateJavascript(script, null)
+                    view.evaluateJavascript(playerState, null)
+                }
             }
         }
         page.webChromeClient = object : WebChromeClient() {
+            private val poster = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+            override fun getDefaultVideoPoster(): Bitmap = poster
+
             override fun onConsoleMessage(message: ConsoleMessage): Boolean {
                 if (debug && message.message().startsWith("[adstrip]")) Log.d("TVTube", message.message())
                 return super.onConsoleMessage(message)
@@ -115,8 +151,10 @@ class MainActivity : Activity() {
             page.postDelayed(this, 1500)
         }
     }
-    override fun onResume() { super.onResume(); page.onResume(); page.post(checkPlayback) }
+    override fun onResume() { super.onResume(); foreground = true; page.onResume(); page.post(checkPlayback) }
     override fun onPause() {
+        foreground = false
+        spinner.visibility = View.GONE
         page.removeCallbacks(checkPlayback)
         page.keepScreenOn = false
         page.onPause()

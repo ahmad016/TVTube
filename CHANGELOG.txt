@@ -1,2 +1,1 @@
-Update system test from GitHub
-Ad script delivered remotely (v2)
+Black loading screen with a spinner instead of the grey play icon
